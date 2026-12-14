@@ -5,9 +5,9 @@
 # -------------------------
 # Project Settings
 # -------------------------
-project_name = "prod"
+project_name = "end-to-end-rag"
 stage        = "dev"
-aws_region   = "us-east-1"
+aws_region   = "ap-south-1"
 
 # -------------------------
 # Lambda Settings
@@ -18,7 +18,7 @@ lambda_timeout     = 150
 # -------------------------
 # GitHub Repository Settings
 # -------------------------
-github_repo   = "genieincodebottle/rag-app-on-aws"
+github_repo   = "zakiansari07-art/production-grade-rag-application"
 github_branch = "develop"
 
 # -------------------------
