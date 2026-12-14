@@ -360,6 +360,9 @@ jobs:
         working-directory: environments/${{ needs.determine_environment.outputs.environment }}
         run: |
             # Apply the plan and capture output
+            # tee normally hides the Terraform exit code; pipefail makes a failed
+            # apply fail this step and prevents later AWS lookups from running.
+            set -o pipefail
             terraform apply -auto-approve tfplan | tee apply_output.txt
             
             # Wait a moment to ensure state is consistent
@@ -410,10 +413,11 @@ jobs:
               echo "RDS instance is in $STATUS state. Waiting..."
             fi
             
-            # If we've reached the maximum attempts, exit with a warning
+            # Fail instead of continuing to database initialization when RDS
+            # never became available.
             if [ $ATTEMPT -eq $MAX_ATTEMPTS ]; then
-              echo "Warning: Maximum attempts reached. RDS instance may not be fully available yet."
-              break
+              echo "Error: RDS instance did not become available after $MAX_ATTEMPTS attempts (last status: $STATUS)."
+              exit 1
             fi
             
             ATTEMPT=$((ATTEMPT+1))
@@ -456,18 +460,6 @@ jobs:
             echo "DB secret ARN not found, skipping Lambda environment updates"
           fi
       
-      - name: Update Lambda functions
-        run: |
-          # Special handling for db_init function and auth_handler which may not be managed by Terraform
-          DB_INIT_NAME="${PROJECT_NAME}-${STAGE}-db-init"
-          AUTH_HANDLER_NAME="${PROJECT_NAME}-${STAGE}-auth-handler"
-          LAMBDA_BUCKET_NAME="${PROJECT_NAME}-${STAGE}-lambda-code"
-          
-          # Update the functions that might not be in Terraform
-          echo "Updating Lambda functions..."
-          aws lambda update-function-code --function-name $DB_INIT_NAME --s3-bucket $LAMBDA_BUCKET_NAME --s3-key "lambda/db_init.zip" || echo "Failed to update db_init, continuing..."
-          aws lambda update-function-code --function-name $AUTH_HANDLER_NAME --s3-bucket $LAMBDA_BUCKET_NAME --s3-key "lambda/auth_handler.zip" || echo "Failed to update auth_handler, continuing..."
-      
       - name: Invoke Database Init Lambda
         run: |
           DB_INIT_NAME="${PROJECT_NAME}-${STAGE}-db-init"
@@ -484,10 +476,11 @@ jobs:
             RETRY_COUNT=$((RETRY_COUNT+1))
             
             echo "Attempt $RETRY_COUNT to invoke DB init Lambda..."
-            RESPONSE=$(aws lambda invoke --function-name $DB_INIT_NAME --payload '{}' /tmp/db_init_output.json 2>&1)
-            STATUS_CODE=$?
-            
-            if [ $STATUS_CODE -eq 0 ]; then
+            if RESPONSE=$(aws lambda invoke \
+              --function-name "$DB_INIT_NAME" \
+              --cli-binary-format raw-in-base64-out \
+              --payload '{}' \
+              /tmp/db_init_output.json 2>&1); then
               # Check if the Lambda executed successfully
               FUNCTION_ERROR=$(echo "$RESPONSE" | grep "FunctionError" || echo "")
               
@@ -508,16 +501,24 @@ jobs:
           done
           
           if [ "$SUCCESS" != "true" ]; then
-            echo "Warning: Failed to successfully invoke DB initialization Lambda after $MAX_RETRIES attempts"
-            echo "Manual initialization may be required"
+            echo "Error: Failed to initialize the database after $MAX_RETRIES attempts."
+            exit 1
           fi
 
       - name: Verify deployment
         run: |
           UPLOAD_HANDLER_NAME="${PROJECT_NAME}-${STAGE}-upload-handler"
           echo "Verifying deployment by invoking ${UPLOAD_HANDLER_NAME}..."
-          aws lambda invoke --function-name $UPLOAD_HANDLER_NAME --payload '{"action": "healthcheck"}' response.json || echo "Verification failed, but deployment may still be successful"
-          cat response.json || echo "Could not get response"
+          aws lambda invoke \
+            --function-name "$UPLOAD_HANDLER_NAME" \
+            --cli-binary-format raw-in-base64-out \
+            --payload '{"action":"healthcheck"}' \
+            response.json
+          cat response.json
+          if grep -q '"FunctionError"' response.json; then
+            echo "Error: Upload handler health check returned a Lambda error."
+            exit 1
+          fi
 
   integration_tests:
     needs: [determine_environment, terraform-apply]
